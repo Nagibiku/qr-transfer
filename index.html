@@ -1,0 +1,410 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>QR Transfer</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: #f4f5f7; color: #1f2430; padding: 16px; }
+  h1 { font-size: 18px; margin: 0 0 12px; }
+  h2 { font-size: 15px; margin: 0 0 8px; }
+  .card { background: #fff; border-radius: 14px; padding: 16px; margin-bottom: 14px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+  .btn { display: block; width: 100%; text-align: center; background: #2f6fed; color: #fff; border: 0; border-radius: 10px; padding: 14px; font-size: 16px; text-decoration: none; cursor: pointer; }
+  .btn.small { display: inline-block; width: auto; padding: 8px 14px; font-size: 14px; }
+  input[type=file] { display: none; }
+  .item { padding: 10px 0; border-bottom: 1px solid #eef0f4; }
+  .item:last-child { border-bottom: 0; }
+  .name { word-break: break-all; }
+  .meta { font-size: 13px; color: #667; }
+  .bar { height: 6px; background: #e3e7ef; border-radius: 3px; margin-top: 6px; overflow: hidden; }
+  .bar i { display: block; height: 100%; width: 0; background: #2f6fed; }
+  .ok { color: #1a8f4d; }
+  .err { color: #c62828; }
+  .empty { color: #99a; }
+  .note { font-size: 12px; color: #889; margin-top: 8px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<h1>QR Transfer</h1>
+
+<div class="card" id="statusCard">
+  <div id="status">Đang khởi động…</div>
+  <button class="btn small" id="retry" hidden style="margin-top:10px">Thử lại</button>
+</div>
+
+<div id="main" hidden>
+  <div class="card">
+    <h2>Gửi file lên máy tính</h2>
+    <label class="btn" for="files">Chọn file để gửi</label>
+    <input id="files" type="file" multiple>
+    <div id="uploads"></div>
+  </div>
+
+  <div class="card">
+    <h2>File từ máy tính</h2>
+    <div id="list"><div class="empty">Máy tính chưa chia sẻ file nào.</div></div>
+    <div class="note">File rất lớn (trên khoảng 1 GB) có thể không tải được trên điện thoại vì hết bộ nhớ.</div>
+  </div>
+</div>
+
+<script src="peerjs.min.js"></script>
+<script src="config.js"></script>
+<script>
+(function () {
+  'use strict';
+
+  var CHUNK = 16 * 1024;
+  var READ_SIZE = 256 * 1024;
+  var HIGH_WATER = 1024 * 1024;
+  var LOW_WATER = 256 * 1024;
+
+  var $ = function (id) { return document.getElementById(id); };
+  var hostId = decodeURIComponent(location.hash.replace(/^#/, ''));
+
+  var peer = null;
+  var conn = null;
+  var state = 'init'; // init | connecting | waiting | connected | denied | closed
+  var connectTimer = null;
+  var ackWaiter = null; // { resolve, reject } chờ put-ok / put-err
+  var dl = null; // file đang tải về
+  var rows = {}; // id file của máy tính -> { btn, meta, fill }
+  var wakeLock = null;
+
+  var fmt = function (n) {
+    if (n < 1024) return n + ' B';
+    if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+    if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB';
+    return (n / 1073741824).toFixed(2) + ' GB';
+  };
+
+  function setStatus(text, cls, showRetry) {
+    var s = $('status');
+    s.textContent = text;
+    s.className = cls || '';
+    $('retry').hidden = !showRetry;
+  }
+
+  // ---------------------------------------------------------------- kết nối
+
+  function connect() {
+    state = 'connecting';
+    $('main').hidden = true;
+    if (!/^[A-Za-z0-9_-]{8,64}$/.test(hostId)) {
+      setStatus('Mã không hợp lệ. Hãy quét lại mã QR từ ứng dụng trên máy tính.', 'err');
+      return;
+    }
+    if (typeof peerjs === 'undefined') {
+      setStatus('Không nạp được thư viện kết nối. Hãy kiểm tra mạng rồi tải lại trang.', 'err', true);
+      return;
+    }
+    setStatus('Đang kết nối tới máy tính…');
+    connectTimer = setTimeout(function () {
+      if (state === 'connecting') {
+        setStatus('Không kết nối được. Mạng hiện tại có thể đang chặn kết nối trực tiếp, hoặc ứng dụng trên máy tính đã tắt.', 'err', true);
+      }
+    }, 25000);
+
+    peer = new peerjs.Peer(window.QRT_PEER_OPTIONS || {});
+    peer.on('open', function () {
+      conn = peer.connect(hostId, {
+        reliable: true,
+        serialization: 'raw',
+        metadata: { ua: navigator.userAgent }
+      });
+      conn.on('open', function () {
+        clearTimeout(connectTimer);
+        state = 'waiting';
+        setStatus('Đã nối tới máy tính. Hãy bấm "Cho phép" trên máy tính…');
+      });
+      conn.on('data', onData);
+      conn.on('close', onClose);
+      conn.on('error', onClose);
+    });
+    peer.on('error', function (err) {
+      if (state === 'connected' || state === 'waiting') return; // lỗi báo hiệu sau khi đã nối thì không ảnh hưởng
+      clearTimeout(connectTimer);
+      if (err && err.type === 'peer-unavailable') {
+        setStatus('Không tìm thấy máy tính. Ứng dụng có thể đã tắt, hoặc mã QR đã cũ. Hãy quét lại mã mới.', 'err', true);
+      } else {
+        setStatus('Lỗi kết nối (' + ((err && err.type) || 'không rõ') + ').', 'err', true);
+      }
+    });
+  }
+
+  function onClose() {
+    clearTimeout(connectTimer);
+    if (state === 'denied') return;
+    var was = state;
+    state = 'closed';
+    $('main').hidden = true;
+    if (ackWaiter) { ackWaiter.reject(new Error('Mất kết nối')); ackWaiter = null; }
+    dl = null;
+    releaseWake();
+    setStatus(was === 'connected' ? 'Mất kết nối với máy tính.' : 'Kết nối bị đóng.', 'err', true);
+  }
+
+  $('retry').onclick = function () {
+    try { if (peer) peer.destroy(); } catch (e) {}
+    location.reload();
+  };
+
+  function requestWake() {
+    try {
+      if (navigator.wakeLock) {
+        navigator.wakeLock.request('screen').then(function (l) { wakeLock = l; }, function () {});
+      }
+    } catch (e) {}
+  }
+  function releaseWake() {
+    try { if (wakeLock) wakeLock.release(); } catch (e) {}
+    wakeLock = null;
+  }
+
+  // ---------------------------------------------------------------- nhận tin nhắn
+
+  function onData(d) {
+    if (typeof d === 'string') {
+      var msg;
+      try { msg = JSON.parse(d); } catch (e) { return; }
+      return onMessage(msg);
+    }
+    if (!dl) return;
+    dl.parts.push(d);
+    dl.received += d.byteLength;
+    scheduleProgress();
+  }
+
+  function onMessage(msg) {
+    switch (msg.t) {
+      case 'accepted':
+        state = 'connected';
+        setStatus('Đã kết nối với máy tính.', 'ok');
+        $('main').hidden = false;
+        requestWake();
+        break;
+      case 'denied':
+        state = 'denied';
+        $('main').hidden = true;
+        setStatus('Máy tính đã từ chối kết nối.', 'err');
+        break;
+      case 'list':
+        renderList(msg.items || []);
+        break;
+      case 'file-start':
+        dl = { id: msg.id, name: msg.name, size: msg.size, parts: [], received: 0 };
+        break;
+      case 'file-end':
+        finishDownload(msg);
+        break;
+      case 'get-err':
+        if (rows[msg.id]) {
+          rows[msg.id].meta.textContent = 'Lỗi: ' + (msg.message || 'không tải được');
+          rows[msg.id].meta.className = 'meta err';
+          rows[msg.id].btn.disabled = false;
+        }
+        dl = null;
+        break;
+      case 'put-ok':
+        if (ackWaiter) { ackWaiter.resolve(msg); ackWaiter = null; }
+        break;
+      case 'put-err':
+        if (ackWaiter) { ackWaiter.reject(new Error(msg.message || 'Máy tính báo lỗi')); ackWaiter = null; }
+        break;
+    }
+  }
+
+  // ---------------------------------------------------------------- tải file từ máy tính về
+
+  var progressQueued = false;
+  function scheduleProgress() {
+    if (progressQueued) return;
+    progressQueued = true;
+    requestAnimationFrame(function () {
+      progressQueued = false;
+      if (!dl || !rows[dl.id]) return;
+      var pct = dl.size ? Math.min(100, Math.round(dl.received / dl.size * 100)) : 0;
+      rows[dl.id].fill.style.width = pct + '%';
+      rows[dl.id].meta.textContent = 'Đang tải ' + fmt(dl.received) + ' / ' + fmt(dl.size);
+    });
+  }
+
+  function finishDownload(msg) {
+    var cur = dl;
+    dl = null;
+    if (!cur) return;
+    var row = rows[cur.id];
+    if (cur.received !== cur.size || (msg.size != null && msg.size !== cur.size)) {
+      if (row) {
+        row.meta.textContent = 'Lỗi: dữ liệu nhận không đủ';
+        row.meta.className = 'meta err';
+        row.btn.disabled = false;
+      }
+      return;
+    }
+    var blob = new Blob(cur.parts, { type: 'application/octet-stream' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = cur.name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 120000);
+    if (row) {
+      row.fill.style.width = '100%';
+      row.meta.textContent = 'Đã tải xong (' + fmt(cur.size) + ')';
+      row.meta.className = 'meta ok';
+      row.btn.disabled = false;
+    }
+  }
+
+  function renderList(items) {
+    var box = $('list');
+    box.textContent = '';
+    rows = {};
+    if (!items.length) {
+      var e = document.createElement('div');
+      e.className = 'empty';
+      e.textContent = 'Máy tính chưa chia sẻ file nào.';
+      box.appendChild(e);
+      return;
+    }
+    items.forEach(function (it) {
+      var row = document.createElement('div');
+      row.className = 'item';
+      var n = document.createElement('div');
+      n.className = 'name';
+      n.textContent = it.name;
+      var meta = document.createElement('div');
+      meta.className = 'meta';
+      meta.textContent = fmt(it.size);
+      var btn = document.createElement('button');
+      btn.className = 'btn small';
+      btn.style.marginTop = '8px';
+      btn.textContent = 'Tải về';
+      var bar = document.createElement('div');
+      bar.className = 'bar';
+      var fill = document.createElement('i');
+      bar.appendChild(fill);
+      btn.onclick = function () {
+        if (!conn || !conn.open) return;
+        btn.disabled = true;
+        meta.className = 'meta';
+        meta.textContent = 'Đang chờ máy tính…';
+        conn.send(JSON.stringify({ t: 'get', id: it.id }));
+      };
+      row.appendChild(n);
+      row.appendChild(meta);
+      row.appendChild(bar);
+      row.appendChild(btn);
+      box.appendChild(row);
+      rows[it.id] = { btn: btn, meta: meta, fill: fill };
+    });
+  }
+
+  // ---------------------------------------------------------------- gửi file lên máy tính
+
+  function readSlice(file, a, b) {
+    return new Promise(function (resolve, reject) {
+      var fr = new FileReader();
+      fr.onload = function () { resolve(fr.result); };
+      fr.onerror = function () { reject(fr.error || new Error('Không đọc được file')); };
+      fr.readAsArrayBuffer(file.slice(a, b));
+    });
+  }
+
+  function waitBuffer() {
+    var dc = conn.dataChannel;
+    if (dc.bufferedAmount <= HIGH_WATER) return Promise.resolve();
+    return new Promise(function (resolve) {
+      var done = false;
+      var timer = null;
+      function fin() {
+        if (done) return;
+        done = true;
+        clearInterval(timer);
+        dc.removeEventListener('bufferedamountlow', fin);
+        resolve();
+      }
+      dc.bufferedAmountLowThreshold = LOW_WATER;
+      dc.addEventListener('bufferedamountlow', fin);
+      timer = setInterval(function () {
+        if (dc.bufferedAmount <= LOW_WATER || dc.readyState !== 'open') fin();
+      }, 50);
+    });
+  }
+
+  function ensureOpen() {
+    if (!conn || !conn.open || state !== 'connected') throw new Error('Mất kết nối');
+  }
+
+  async function uploadFile(file, ui) {
+    ensureOpen();
+    var ack = new Promise(function (resolve, reject) { ackWaiter = { resolve: resolve, reject: reject }; });
+    ack.catch(function () {}); // tránh cảnh báo khi lỗi xảy ra trước lúc chờ
+    conn.send(JSON.stringify({ t: 'put-start', name: file.name, size: file.size }));
+    var off = 0;
+    while (off < file.size) {
+      var end = Math.min(off + READ_SIZE, file.size);
+      var buf = await readSlice(file, off, end);
+      for (var i = 0; i < buf.byteLength; i += CHUNK) {
+        await waitBuffer();
+        ensureOpen();
+        conn.send(new Uint8Array(buf, i, Math.min(CHUNK, buf.byteLength - i)));
+      }
+      off = end;
+      ui.fill.style.width = Math.round(off / file.size * 100) + '%';
+      ui.meta.textContent = fmt(off) + ' / ' + fmt(file.size);
+    }
+    ensureOpen();
+    conn.send(JSON.stringify({ t: 'put-end' }));
+    await ack;
+  }
+
+  var uploadChain = Promise.resolve();
+
+  $('files').addEventListener('change', function (e) {
+    var files = Array.prototype.slice.call(e.target.files);
+    e.target.value = '';
+    files.forEach(function (file) {
+      var item = document.createElement('div');
+      item.className = 'item';
+      var name = document.createElement('div');
+      name.className = 'name';
+      name.textContent = file.name;
+      var meta = document.createElement('div');
+      meta.className = 'meta';
+      meta.textContent = fmt(file.size) + ' — đang chờ…';
+      var bar = document.createElement('div');
+      bar.className = 'bar';
+      var fill = document.createElement('i');
+      bar.appendChild(fill);
+      item.appendChild(name);
+      item.appendChild(meta);
+      item.appendChild(bar);
+      $('uploads').appendChild(item);
+
+      uploadChain = uploadChain.then(function () {
+        return uploadFile(file, { meta: meta, fill: fill });
+      }).then(function () {
+        fill.style.width = '100%';
+        meta.textContent = fmt(file.size) + ' — đã gửi xong';
+        meta.className = 'meta ok';
+      }, function (err) {
+        meta.textContent = 'Lỗi: ' + (err && err.message ? err.message : 'không gửi được');
+        meta.className = 'meta err';
+      });
+    });
+  });
+
+  // Dùng cho kiểm thử tự động
+  window.qrt = { conn: function () { return conn; }, state: function () { return state; } };
+
+  connect();
+})();
+</script>
+</body>
+</html>
